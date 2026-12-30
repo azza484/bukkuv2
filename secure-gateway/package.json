@@ -1,0 +1,1 @@
+{"name":"bukku-v2-private-gateway","version":"1.0.0","private":true,"type":"module","engines":{"node":">=22"},"scripts":{"start":"node gateway.mjs","test":"node --test gateway.test.mjs"},"dependencies":{"@centry-digital/bukku-mcp":"2.0.5","mcp-proxy":"6.11.9","jose":"6.3.1"}}
