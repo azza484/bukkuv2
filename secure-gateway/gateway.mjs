@@ -6,6 +6,7 @@ import {resolve} from 'node:path';
 import {createRemoteJWKSet,jwtVerify} from 'jose';
 
 const scope='bukku:access';
+export const activationPlaceholder='PENDING_SECURE_ACTIVATION';
 const resourceMeta='/.well-known/oauth-protected-resource/mcp';
 const METHODS=new Set(['GET','POST','DELETE']);
 const headersToProxy=['accept','content-type','content-length','mcp-session-id','mcp-protocol-version','last-event-id','mcp-method','mcp-name'];
@@ -22,7 +23,7 @@ export function configuration(env=process.env){
   if(!validPort(port)||!validPort(innerPort)||port===innerPort)throw Error('Invalid ports');
   return {resource,issuer,client,sub,port,innerPort};
 }
-export function makeGateway(c,{keys=createRemoteJWKSet(new URL('.well-known/jwks.json',c.issuer)),ready=async()=>true}={}){
+export function makeGateway(c,{keys=createRemoteJWKSet(new URL('.well-known/jwks.json',c.issuer)),ready=async()=>true,pendingActivation=false}={}){
   function json(res,status,body,more={}){res.writeHead(status,{'content-type':'application/json','cache-control':'no-store','x-content-type-options':'nosniff',...more});res.end(JSON.stringify(body))}
   function reject(res,status,error){
     const ch='Bearer resource_metadata="'+new URL(resourceMeta,c.resource).href+'", scope="'+scope+'"'+(error?', error="'+error+'"':'');
@@ -30,7 +31,7 @@ export function makeGateway(c,{keys=createRemoteJWKSet(new URL('.well-known/jwks
   }
   return http.createServer(async(req,res)=>{
     try{
-      if(req.url==='/health'&&req.method==='GET'){const ok=await ready();return json(res,ok?200:503,{status:ok?'ready':'not_ready'});}
+      if(req.url==='/health'&&req.method==='GET'){const ok=await ready();return json(res,ok?200:503,{status:ok?'ready':'not_ready',backend:pendingActivation?'pending_activation':ok?'ready':'not_ready'});}
       if((req.url===resourceMeta||req.url==='/.well-known/oauth-protected-resource')&&req.method==='GET')return json(res,200,{resource:c.resource,authorization_servers:[c.issuer],scopes_supported:[scope],bearer_methods_supported:['header']});
       // No alternate path, unprotected SSE endpoint, query-string auth or web UI.
       if(req.url!=='/mcp')return json(res,404,{error:'not_found'});
@@ -45,6 +46,8 @@ export function makeGateway(c,{keys=createRemoteJWKSet(new URL('.well-known/jwks
       if(claims.sub!==c.sub||claims.client_id!==c.client)return reject(res,403,'insufficient_scope');
       if(typeof claims.scope!=='string'||!claims.scope.split(/\s+/).includes(scope))return reject(res,403,'insufficient_scope');
       // Only after verified token, exact owner and exact OAuth client are validated.
+      // When intentionally provisioned with a placeholder, no Bukku process or credential is used.
+      if(pendingActivation)return json(res,503,{error:'backend_pending_activation'});
       const forward={host:'127.0.0.1:'+c.innerPort};
       for(const name of headersToProxy)if(req.headers[name]!==undefined)forward[name]=req.headers[name];
       const upstream=http.request({host:'127.0.0.1',port:c.innerPort,path:'/mcp',method:req.method,headers:forward,timeout:0},reply=>{
@@ -67,15 +70,20 @@ function loopbackReady(port){
 async function main(){
   const c=configuration();
   if(!process.env.BUKKU_API_TOKEN||!process.env.BUKKU_COMPANY_SUBDOMAIN)throw Error('Missing Bukku credentials');
-  const here=fileURLToPath(new URL('.',import.meta.url));
-  const bin=resolve(here,'node_modules/.bin/mcp-proxy'),bukku=resolve(here,'node_modules/.bin/bukku-mcp');
-  // Internal MCP service listens on loopback only. It receives no external OAuth token.
-  const child=spawn(bin,['--host','127.0.0.1','--port',String(c.innerPort),'--server','stream','--endpoint','/mcp','--',bukku],{stdio:'ignore',shell:false,env:process.env});
-  const server=makeGateway(c,{ready:()=>loopbackReady(c.innerPort)});
-  child.once('error',()=>{console.error('Internal MCP proxy start failed');process.exit(1)});
-  child.once('exit',()=>{console.error('Internal MCP proxy stopped');process.exit(1)});
-  const stop=()=>{child.kill('SIGTERM');server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),8000).unref()};
+  const pendingActivation=process.env.BUKKU_API_TOKEN===activationPlaceholder;
+  let child;
+  let stopping=false;
+  const server=makeGateway(c,{pendingActivation,ready:pendingActivation?async()=>true:()=>loopbackReady(c.innerPort)});
+  if(!pendingActivation){
+    const here=fileURLToPath(new URL('.',import.meta.url));
+    const bin=resolve(here,'node_modules/.bin/mcp-proxy'),bukku=resolve(here,'node_modules/.bin/bukku-mcp');
+    // Internal MCP service listens on loopback only. It receives no external OAuth token.
+    child=spawn(bin,['--host','127.0.0.1','--port',String(c.innerPort),'--server','stream','--endpoint','/mcp','--',bukku],{stdio:'ignore',shell:false,env:process.env});
+    child.once('error',()=>{if(!stopping){console.error('Internal MCP proxy start failed');process.exit(1)}});
+    child.once('exit',()=>{if(!stopping){console.error('Internal MCP proxy stopped');process.exit(1)}});
+  }
+  const stop=()=>{stopping=true;child?.kill('SIGTERM');server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),8000).unref()};
   process.once('SIGTERM',stop);process.once('SIGINT',stop);
-  server.listen(c.port,'0.0.0.0',()=>console.log('OAuth gateway listening (private owner only)'));
+  server.listen(c.port,'0.0.0.0',()=>console.log(pendingActivation?'OAuth gateway listening (backend pending activation)':'OAuth gateway listening (private owner only)'));
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url))main().catch(()=>{console.error('Gateway configuration invalid; refusing startup');process.exit(1)});

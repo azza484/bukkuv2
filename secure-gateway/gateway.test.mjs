@@ -39,3 +39,29 @@ test('every MCP operation requires a signed, scoped token for the precise owner 
     for(const f of forwarded){assert.equal(f.path,'/mcp');assert.equal(f.headers.authorization,undefined);assert.equal(f.headers['x-secret-header'],undefined);}
   }finally{await close(gateway);await close(inner)}
 });
+
+test('pending activation stays fail closed while serving only gateway health and discovery',async()=>{
+  const {privateKey,publicKey}=await generateKeyPair('RS256');
+  const pub=await exportJWK(publicKey);pub.kid='pending';pub.alg='RS256';
+  const keys=createLocalJWKSet({keys:[pub]});
+  let forwarded=0;
+  const inner=http.createServer((req,res)=>{forwarded++;res.end('{}')});
+  const innerPort=await run(inner);
+  const gateway=makeGateway({...config,innerPort},{keys,pendingActivation:true});
+  const port=await run(gateway);
+  const base='http://127.0.0.1:'+port;
+  try{
+    const mint=(subClaim=sub)=>new SignJWT({client_id:client,scope:'bukku:access'}).setProtectedHeader({alg:'RS256',kid:'pending',typ:'at+jwt'}).setIssuer(issuer).setAudience(resource).setSubject(subClaim).setIssuedAt().setExpirationTime('5m').sign(privateKey);
+    const health=await fetch(base+'/health');assert.equal(health.status,200);assert.deepEqual(await health.json(),{status:'ready',backend:'pending_activation'});
+    assert.equal((await fetch(base+'/.well-known/oauth-protected-resource/mcp')).status,200);
+    assert.equal((await fetch(base+'/sse')).status,404);
+    for(const method of ['GET','POST','DELETE']){
+      const request=(token)=>fetch(base+'/mcp',{method,headers:token?{authorization:'Bearer '+token}:{},...(method==='POST'?{body:'{}'}:{})});
+      assert.equal((await request()).status,401);
+      assert.equal((await request('x.y.z')).status,401);
+      assert.equal((await request(await mint('auth0|wrong_owner'))).status,403);
+      const response=await request(await mint());assert.equal(response.status,503);assert.deepEqual(await response.json(),{error:'backend_pending_activation'});
+    }
+    assert.equal(forwarded,0);
+  }finally{await close(gateway);await close(inner)}
+});
